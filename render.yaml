@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: sepaq-context-demo
+    runtime: node
+    plan: starter
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DB_PATH
+        value: /var/data/demo.db
+      - key: AGENT_API_KEY
+        generateValue: true
+      - key: BOT_API_KEY
+        generateValue: true
+    disk:
+      name: sepaq-demo-data
+      mountPath: /var/data
+      sizeGB: 1
