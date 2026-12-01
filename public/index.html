@@ -1,0 +1,330 @@
+<!doctype html>
+<html lang="fr-CA">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Démo SÉPAQ | Portail agent</title>
+  <style>
+    :root {
+      --navy:#123c32; --green:#397b48; --pale:#edf5ec;
+      --text:#20352f; --muted:#5b7068; --border:#d4e0d9;
+      --bg:#f5f8f5; --white:#fff; --gold:#fff2bf;
+    }
+    * { box-sizing:border-box; }
+    body { margin:0; font:16px/1.5 Arial,sans-serif; color:var(--text); background:var(--bg); }
+    .banner { padding:.55rem 1rem; text-align:center; background:var(--gold); font-weight:bold; }
+    header { background:var(--white); border-bottom:4px solid var(--green); }
+    .head, main, footer { max-width:1100px; margin:auto; padding:1rem 1.25rem; }
+    .head { display:flex; justify-content:space-between; align-items:center; gap:1rem; }
+    .head h1 { margin:0; color:var(--navy); font-size:1.35rem; }
+    .head a { color:var(--green); font-weight:bold; }
+    .notice { margin:1.1rem 0; padding:1rem; background:var(--pale); border-left:5px solid var(--green); }
+    .grid { display:grid; grid-template-columns:1fr 1fr; gap:1rem; align-items:start; }
+    .card { background:var(--white); border:1px solid var(--border); border-radius:8px; overflow:hidden; margin-bottom:1rem; }
+    .card h2 { margin:0; padding:.8rem 1rem; font-size:1.05rem; color:var(--navy); background:#f8fbf8; border-bottom:1px solid var(--border); }
+    .body { padding:1rem; }
+    label { display:block; margin:.65rem 0 .25rem; font-weight:bold; font-size:.9rem; }
+    input,select { width:100%; min-height:42px; padding:.55rem .65rem; border:1px solid #9aafa4; border-radius:4px; font:inherit; }
+    button,.button { display:inline-block; margin:.75rem .35rem 0 0; padding:.65rem 1rem; border:0; border-radius:22px; background:var(--green); color:white; font:inherit; font-weight:bold; cursor:pointer; text-decoration:none; }
+    button.secondary { background:white; color:var(--green); border:1px solid var(--green); }
+    .row { display:flex; gap:.6rem; align-items:end; }
+    .row > * { flex:1; }
+    #message { min-height:1.4rem; color:var(--green); font-weight:bold; white-space:pre-wrap; }
+    .hint { color:var(--muted); font-size:.9rem; }
+    .sample { background:var(--pale); padding:.7rem; border-radius:4px; }
+    pre { white-space:pre-wrap; overflow-wrap:anywhere; background:#f4f7f5; padding:.75rem; border-radius:4px; }
+    @media(max-width:700px) { .grid { grid-template-columns:1fr; } .row { display:block; } }
+  </style>
+</head>
+<body>
+  <div class="banner">DÉMONSTRATION SEULEMENT — Données fictives, site non officiel de la SÉPAQ</div>
+  <header><div class="head">
+    <h1>Démo SÉPAQ · Portail agent</h1>
+    <a href="/caller.html">Ouvrir la consultation du profil</a>
+  </div></header>
+
+  <main>
+    <div class="notice">
+      <strong>⚠️ Données fictives seulement.</strong>
+      Les renseignements affichés et les enregistrements créés ici ne proviennent pas de comptes SÉPAQ réels.
+    </div>
+    <p id="message" role="status" aria-live="polite"></p>
+
+    <div class="grid">
+      <div>
+        <section class="card">
+          <h2>Accès de l’agent</h2>
+          <div class="body">
+            <p class="hint">La clé est conservée uniquement dans cette session de navigateur.</p>
+            <label for="key">Clé d’agent</label>
+            <input id="key" type="password" autocomplete="off">
+            <button id="saveKey">Utiliser la clé</button>
+            <button id="clearKey" class="secondary">Effacer</button>
+          </div>
+        </section>
+
+        <section class="card">
+          <h2>Rechercher un client</h2>
+          <div class="body">
+            <label for="searchType">Rechercher par</label>
+            <select id="searchType">
+              <option value="customerNumber">Numéro de client</option>
+              <option value="phone">Téléphone</option>
+            </select>
+            <label for="searchValue">Valeur de recherche</label>
+            <input id="searchValue" placeholder="Ex. : DEMO-001">
+            <button id="search">Rechercher</button>
+            <p class="sample"><strong>Profils de démo :</strong><br>
+              DEMO-001 · DEMO-002 · DEMO-003 · DEMO-004
+            </p>
+          </div>
+        </section>
+
+        <section class="card">
+          <h2>Renseignements du client</h2>
+          <div class="body">
+            <label for="customerNumber">Numéro de client</label>
+            <input id="customerNumber">
+            <label for="name">Nom</label>
+            <input id="name">
+            <label for="phone">Téléphone</label>
+            <input id="phone" type="tel">
+            <label for="language">Langue</label>
+            <select id="language">
+              <option value="fr-CA">Français</option>
+              <option value="en">English</option>
+            </select>
+            <button id="newCustomer" class="secondary">Nouveau client</button>
+            <button id="saveCustomer">Enregistrer</button>
+          </div>
+        </section>
+      </div>
+
+      <div>
+        <section class="card">
+          <h2>Ajouter une information au profil</h2>
+          <div class="body">
+            <p class="hint">Sélectionne d’abord un client. L’ajout passe par le webhook de démonstration.</p>
+            <label for="eventType">Type d’information</label>
+            <select id="eventType">
+              <option value="reservation">Réservation (camping ou chasse)</option>
+              <option value="permit">Permis</option>
+              <option value="pass">Passe</option>
+            </select>
+
+            <div id="reservationFields">
+              <label for="category">Catégorie</label>
+              <select id="category"><option>Camping</option><option>Chasse</option></select>
+              <label for="date">Date</label><input id="date" type="date">
+              <label for="location">Emplacement / activité</label><input id="location">
+              <label for="region">Parc ou région</label><input id="region">
+              <label for="reference">Référence</label><input id="reference">
+            </div>
+
+            <div id="permitFields" hidden>
+              <label for="permitType">Type de permis</label><input id="permitType" placeholder="Ex. : Permis de chasse">
+              <label for="season">Saison</label><input id="season" placeholder="Ex. : 2026">
+              <label for="permitRegion">Région</label><input id="permitRegion">
+              <label for="permitFrom">Valide du</label><input id="permitFrom" type="date">
+              <label for="permitTo">Valide au</label><input id="permitTo" type="date">
+            </div>
+
+            <div id="passFields" hidden>
+              <label for="passType">Type de passe</label><input id="passType" placeholder="Ex. : Passe annuelle — accès aux parcs">
+              <label for="passFrom">Valide du</label><input id="passFrom" type="date">
+              <label for="passTo">Valide au</label><input id="passTo" type="date">
+            </div>
+
+            <button id="addRecord">Ajouter au profil</button>
+          </div>
+        </section>
+
+        <section class="card">
+          <h2>Profil sélectionné</h2>
+          <div class="body">
+            <div id="profile" class="hint">Rechercher un client pour afficher son historique.</div>
+          </div>
+        </section>
+      </div>
+    </div>
+    <p class="hint">Les dossiers sont enregistrés dans SQLite sur le disque persistant Render.</p>
+  </main>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+let currentCustomer = null;
+$("key").value = sessionStorage.getItem("agentKey") || "";
+
+function message(text) { $("message").textContent = text; }
+
+function authHeaders() {
+  const key = sessionStorage.getItem("agentKey");
+  if (!key) throw new Error("Entrez et utilisez d’abord la clé d’agent.");
+  return { "Authorization": "Bearer " + key, "Content-Type": "application/json" };
+}
+
+async function request(url, options = {}) {
+  const response = await fetch(url, {
+    ...options,
+    headers: { ...authHeaders(), ...(options.headers || {}) }
+  });
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || "La requête a échoué.");
+  return data;
+}
+
+function addLine(parent, label, value) {
+  const p = document.createElement("p");
+  p.textContent = label + ": " + (value || "Non précisé");
+  parent.append(p);
+}
+
+function showProfile(data) {
+  currentCustomer = data.customer;
+  $("customerNumber").value = data.customer.customerNumber;
+  $("name").value = data.customer.name;
+  $("phone").value = data.customer.phone;
+  $("language").value = data.customer.language;
+
+  const root = $("profile");
+  root.replaceChildren();
+
+  const title = document.createElement("h3");
+  title.textContent = data.customer.name + " — " + data.customer.customerNumber;
+  root.append(title);
+
+  for (const [label, list] of [
+    ["Réservations", data.reservations],
+    ["Permis", data.permits],
+    ["Passes", data.passes]
+  ]) {
+    const heading = document.createElement("h4");
+    heading.textContent = label;
+    root.append(heading);
+
+    if (!list.length) {
+      addLine(root, label, "Aucun renseignement");
+      continue;
+    }
+
+    list.forEach(item => {
+      const pre = document.createElement("pre");
+      pre.textContent = JSON.stringify(item, null, 2);
+      root.append(pre);
+    });
+  }
+}
+
+$("saveKey").onclick = () => {
+  const key = $("key").value.trim();
+  if (!key) return message("Saisissez une clé d’agent.");
+  sessionStorage.setItem("agentKey", key);
+  message("Clé enregistrée pour cette session.");
+};
+
+$("clearKey").onclick = () => {
+  sessionStorage.removeItem("agentKey");
+  $("key").value = "";
+  message("Clé effacée.");
+};
+
+$("search").onclick = async () => {
+  try {
+    const value = $("searchValue").value.trim();
+    if (!value) throw new Error("Saisissez une valeur de recherche.");
+    const data = await request(
+      "/api/customers?" + $("searchType").value + "=" + encodeURIComponent(value)
+    );
+    showProfile(data);
+    message("Client trouvé.");
+  } catch (error) { message(error.message); }
+};
+
+$("newCustomer").onclick = () => {
+  currentCustomer = null;
+  ["customerNumber", "name", "phone"].forEach(id => $(id).value = "");
+  $("language").value = "fr-CA";
+  $("profile").textContent = "Nouveau client. Remplissez les champs et enregistrez.";
+  message("");
+};
+
+$("saveCustomer").onclick = async () => {
+  try {
+    const body = {
+      customerNumber: $("customerNumber").value,
+      name: $("name").value,
+      phone: $("phone").value,
+      language: $("language").value
+    };
+    const data = await request(
+      currentCustomer ? "/api/customers/" + currentCustomer.id : "/api/customers",
+      { method: currentCustomer ? "PUT" : "POST", body: JSON.stringify(body) }
+    );
+    const number = data.customer.customerNumber;
+    const profile = await fetch("/api/customers?customerNumber=" + encodeURIComponent(number));
+    showProfile(await profile.json());
+    message("Client enregistré.");
+  } catch (error) { message(error.message); }
+};
+
+$("eventType").onchange = () => {
+  $("reservationFields").hidden = $("eventType").value !== "reservation";
+  $("permitFields").hidden = $("eventType").value !== "permit";
+  $("passFields").hidden = $("eventType").value !== "pass";
+};
+
+$("addRecord").onclick = async () => {
+  try {
+    if (!currentCustomer) throw new Error("Recherchez ou créez d’abord un client.");
+
+    const type = $("eventType").value;
+    let data;
+
+    if (type === "reservation") {
+      data = {
+        category: $("category").value,
+        date: $("date").value,
+        location: $("location").value,
+        region: $("region").value,
+        reference: $("reference").value,
+        status: "Confirmée"
+      };
+    } else if (type === "permit") {
+      data = {
+        permitType: $("permitType").value,
+        season: $("season").value,
+        region: $("permitRegion").value,
+        validFrom: $("permitFrom").value,
+        validTo: $("permitTo").value,
+        status: "Valide"
+      };
+    } else {
+      data = {
+        passType: $("passType").value,
+        validFrom: $("passFrom").value,
+        validTo: $("passTo").value,
+        status: "Valide"
+      };
+    }
+
+    await request("/api/webhooks/sepaq", {
+      method: "POST",
+      body: JSON.stringify({
+        eventId: "agent-" + crypto.randomUUID(),
+        customerNumber: currentCustomer.customerNumber,
+        eventType: type,
+        data
+      })
+    });
+
+    const response = await fetch(
+      "/api/customers?customerNumber=" + encodeURIComponent(currentCustomer.customerNumber)
+    );
+    showProfile(await response.json());
+    message("Information ajoutée au profil.");
+  } catch (error) { message(error.message); }
+};
+</script>
+</body>
+</html>
