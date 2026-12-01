@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="fr-CA">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Démo SÉPAQ | Profil du client</title>
+  <style>
+    :root { --green:#397b48; --navy:#123c32; --text:#20352f; --muted:#5b7068; --border:#d4e0d9; --bg:#f5f8f5; }
+    * { box-sizing:border-box; }
+    body { margin:0; font:16px/1.5 Arial,sans-serif; color:var(--text); background:var(--bg); }
+    .banner { padding:.55rem 1rem; text-align:center; background:#fff2bf; font-weight:bold; }
+    header { background:white; border-bottom:4px solid var(--green); }
+    .inner, main { max-width:820px; margin:auto; padding:1rem; }
+    header h1 { margin:0; color:var(--navy); font-size:1.3rem; }
+    .card { margin:1rem 0; background:white; border:1px solid var(--border); border-radius:8px; overflow:hidden; }
+    .card h2 { margin:0; padding:.8rem 1rem; color:var(--navy); font-size:1.05rem; background:#f8fbf8; border-bottom:1px solid var(--border); }
+    .body { padding:1rem; }
+    label { display:block; margin-bottom:.3rem; font-weight:bold; }
+    .row { display:flex; gap:.5rem; }
+    input { flex:1; min-width:0; min-height:42px; padding:.6rem; border:1px solid #9aafa4; border-radius:4px; font:inherit; }
+    button,a.button { display:inline-block; padding:.6rem 1rem; border:0; border-radius:22px; background:var(--green); color:white; font:inherit; font-weight:bold; text-decoration:none; cursor:pointer; }
+    #message { color:var(--green); font-weight:bold; }
+    .hint { color:var(--muted); font-size:.9rem; }
+    .item { margin:.75rem 0; padding:.8rem; border:1px solid var(--border); border-left:4px solid var(--green); border-radius:4px; background:#fbfdfb; }
+    .item p { margin:.2rem 0; }
+    @media(max-width:450px) { .row { flex-direction:column; } }
+  </style>
+</head>
+<body>
+  <div class="banner">DÉMONSTRATION SEULEMENT — Données fictives, site non officiel de la SÉPAQ</div>
+  <header><div class="inner">
+    <h1>Profil du client · Démo SÉPAQ</h1>
+  </div></header>
+  <main>
+    <section class="card">
+      <h2>Rechercher un client</h2>
+      <div class="body">
+        <p class="hint">Recherche de démonstration par numéro de téléphone fictif.</p>
+        <form id="searchForm">
+          <label for="phone">Téléphone</label>
+          <div class="row">
+            <input id="phone" type="tel" placeholder="Ex. : 15145550101">
+            <button type="submit">Rechercher</button>
+          </div>
+        </form>
+        <p id="message" role="status" aria-live="polite"></p>
+      </div>
+    </section>
+
+    <div id="results" hidden>
+      <section class="card"><h2>Profil</h2><div class="body" id="profile"></div></section>
+      <section class="card"><h2>Réservations passées</h2><div class="body" id="reservations"></div></section>
+      <section class="card"><h2>Permis</h2><div class="body" id="permits"></div></section>
+      <section class="card"><h2>Passes d’accès</h2><div class="body" id="passes"></div></section>
+    </div>
+
+    <section class="card">
+      <div class="body">
+        <a class="button" href="/">Ouvrir le portail agent</a>
+        <p class="hint">Données fictives seulement. Ne saisissez pas de véritables renseignements de clients.</p>
+      </div>
+    </section>
+  </main>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+
+function showList(targetId, list, fields, emptyText) {
+  const target = $(targetId);
+  target.replaceChildren();
+  if (!list.length) {
+    const p = document.createElement("p");
+    p.className = "hint";
+    p.textContent = emptyText;
+    target.append(p);
+    return;
+  }
+  list.forEach(record => {
+    const item = document.createElement("article");
+    item.className = "item";
+    fields.forEach(([label, key]) => {
+      const p = document.createElement("p");
+      p.textContent = label + ": " + (record[key] || "Non précisé");
+      item.append(p);
+    });
+    target.append(item);
+  });
+}
+
+async function search(phone) {
+  $("message").textContent = "Recherche du profil…";
+  $("results").hidden = true;
+
+  try {
+    const response = await fetch("/api/users/" + encodeURIComponent(phone), {
+      cache: "no-store"
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(
+      response.status === 404 ? "Aucun client trouvé." : (data.error || "Recherche impossible.")
+    );
+
+    const profile = $("profile");
+    profile.replaceChildren();
+    for (const [label, value] of [
+      ["Nom", data.customer.name],
+      ["Numéro de client", data.customer.customerNumber],
+      ["Téléphone", data.customer.phone],
+      ["Langue", data.customer.language]
+    ]) {
+      const p = document.createElement("p");
+      p.textContent = label + ": " + (value || "Non précisé");
+      profile.append(p);
+    }
+
+    showList("reservations", data.reservations,
+      [["Catégorie", "category"], ["Date", "date"], ["Lieu", "location"],
+       ["Parc / région", "region"], ["Référence", "reference"], ["Statut", "status"]],
+      "Aucune réservation enregistrée.");
+    showList("permits", data.permits,
+      [["Permis", "permitType"], ["Saison", "season"], ["Région", "region"],
+       ["Valide du", "validFrom"], ["Valide au", "validTo"], ["Statut", "status"]],
+      "Aucun permis enregistré.");
+    showList("passes", data.passes,
+      [["Passe", "passType"], ["Valide du", "validFrom"], ["Valide au", "validTo"],
+       ["Statut", "status"]],
+      "Aucune passe enregistrée.");
+
+    $("results").hidden = false;
+    $("message").textContent = "Profil chargé.";
+  } catch (error) {
+    $("message").textContent = error.message;
+  }
+}
+
+$("searchForm").addEventListener("submit", event => {
+  event.preventDefault();
+  const phone = $("phone").value.trim();
+  if (!phone) {
+    $("message").textContent = "Saisissez un numéro de téléphone.";
+    return;
+  }
+  search(phone);
+});
+
+const initialPhone = new URLSearchParams(location.search).get("phone");
+if (initialPhone) {
+  $("phone").value = initialPhone;
+  search(initialPhone);
+}
+</script>
+</body>
+</html>
