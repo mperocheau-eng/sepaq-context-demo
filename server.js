@@ -18,15 +18,15 @@ const AGENT_KEY = process.env.AGENT_API_KEY;
 const BOT_KEY = process.env.BOT_API_KEY;
 
 if (!DATABASE_URL) {
-  throw new Error("Set DATABASE_URL (or NEON_DATABASE_URL).");
+  throw new Error("Set DATABASE_URL or NEON_DATABASE_URL.");
 }
+
 if (!AGENT_KEY || !BOT_KEY) {
   throw new Error("Set AGENT_API_KEY and BOT_API_KEY.");
 }
 
 const pool = new Pool({
   connectionString: DATABASE_URL,
-  // Neon requires TLS. Keep certificate verification enabled where supported.
   ssl: { rejectUnauthorized: false },
   max: 5,
   idleTimeoutMillis: 30000,
@@ -34,17 +34,21 @@ const pool = new Pool({
 });
 
 function keyMatches(provided, expected) {
-  const a = Buffer.from(provided || "");
-  const b = Buffer.from(expected);
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
+  const actual = Buffer.from(provided || "");
+  const wanted = Buffer.from(expected);
+
+  return actual.length === wanted.length &&
+    crypto.timingSafeEqual(actual, wanted);
 }
 
-function auth(keys) {
+function auth(allowedKeys) {
   return (req, res, next) => {
     const match = (req.get("Authorization") || "").match(/^Bearer (.+)$/);
-    if (!match || !keys.some(key => keyMatches(match[1], key))) {
+
+    if (!match || !allowedKeys.some(key => keyMatches(match[1], key))) {
       return res.status(401).json({ error: "Unauthorized" });
     }
+
     next();
   };
 }
@@ -57,23 +61,32 @@ function text(value, field, required = true, max = 300) {
     if (required) throw new Error(`${field} is required`);
     return "";
   }
-  if (typeof value !== "string") throw new Error(`${field} must be a string`);
+
+  if (typeof value !== "string") {
+    throw new Error(`${field} must be a string`);
+  }
 
   const result = value.trim();
+
   if (required && !result) throw new Error(`${field} is required`);
   if (result.length > max) throw new Error(`${field} is too long`);
+
   return result;
 }
 
 function normalizePhone(value) {
   const raw = text(value, "phone", true, 40);
+
   if (!/^[+\d\s().-]+$/.test(raw)) {
     throw new Error("phone contains invalid characters");
   }
+
   const digits = raw.replace(/\D/g, "");
+
   if (digits.length < 7 || digits.length > 15) {
     throw new Error("phone must contain 7–15 digits");
   }
+
   return digits;
 }
 
@@ -83,6 +96,7 @@ function customerNumber(value) {
 
 function customerRow(row) {
   if (!row) return null;
+
   return {
     id: row.id,
     customerNumber: row.customer_number,
@@ -98,7 +112,25 @@ async function getCustomerByNumber(number) {
     "SELECT * FROM customers WHERE customer_number = $1",
     [number]
   );
+
   return result.rows[0] || null;
+}
+
+async function findCustomer(query) {
+  if (query.customerNumber) {
+    return getCustomerByNumber(customerNumber(query.customerNumber));
+  }
+
+  if (query.phone) {
+    const result = await pool.query(
+      "SELECT * FROM customers WHERE phone = $1",
+      [normalizePhone(query.phone)]
+    );
+
+    return result.rows[0] || null;
+  }
+
+  throw new Error("Provide customerNumber or phone");
 }
 
 async function getProfile(customer) {
@@ -109,6 +141,7 @@ async function getProfile(customer) {
       WHERE customer_id = $1
       ORDER BY date DESC, id DESC
     `, [customer.id]),
+
     pool.query(`
       SELECT id, permit_type AS "permitType", season, region,
              valid_from AS "validFrom", valid_to AS "validTo", status
@@ -116,6 +149,7 @@ async function getProfile(customer) {
       WHERE customer_id = $1
       ORDER BY id DESC
     `, [customer.id]),
+
     pool.query(`
       SELECT id, pass_type AS "passType",
              valid_from AS "validFrom", valid_to AS "validTo", status
@@ -123,9 +157,11 @@ async function getProfile(customer) {
       WHERE customer_id = $1
       ORDER BY id DESC
     `, [customer.id]),
+
     pool.query(`
       SELECT conversation_id AS "conversationId", intent, subject,
-             summary, outcome, language, created_at AS "createdAt"
+             summary, outcome, language,
+             created_at AS "createdAt", updated_at AS "updatedAt"
       FROM conversation_summaries
       WHERE customer_id = $1
       ORDER BY id DESC
@@ -142,23 +178,242 @@ async function getProfile(customer) {
   };
 }
 
-async function findCustomer(query) {
-  if (query.customerNumber) {
-    return getCustomerByNumber(customerNumber(query.customerNumber));
+async function sendProfile(res, customer) {
+  if (!customer) {
+    return res.status(404).json({ error: "Customer not found" });
   }
-  if (query.phone) {
-    const result = await pool.query(
-      "SELECT * FROM customers WHERE phone = $1",
-      [normalizePhone(query.phone)]
-    );
-    return result.rows[0] || null;
-  }
-  throw new Error("Provide customerNumber or phone");
+
+  return res.json(await getProfile(customer));
 }
 
-async function sendProfile(res, customer) {
-  if (!customer) return res.status(404).json({ error: "Customer not found" });
-  return res.json(await getProfile(customer));
+async function seedCustomerData() {
+  const countResult = await pool.query(
+    "SELECT COUNT(*)::int AS count FROM customers"
+  );
+
+  if (countResult.rows[0].count > 0) return;
+
+  const client = await pool.connect();
+
+  try {
+    await client.query("BEGIN");
+
+    // Recheck after opening the transaction.
+    const recheck = await client.query(
+      "SELECT COUNT(*)::int AS count FROM customers"
+    );
+
+    if (recheck.rows[0].count > 0) {
+      await client.query("COMMIT");
+      return;
+    }
+
+    async function addCustomer(number, name, phone, language) {
+      const result = await client.query(`
+        INSERT INTO customers (customer_number, name, phone, language)
+        VALUES ($1, $2, $3, $4)
+        RETURNING id
+      `, [number, name, phone, language]);
+
+      return result.rows[0].id;
+    }
+
+    async function addReservation(
+      eventId, customerId, category, date, location, region, reference, status
+    ) {
+      await client.query(`
+        INSERT INTO reservations
+          (event_id, customer_id, category, date, location, region, reference, status)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      `, [
+        eventId, customerId, category, date,
+        location, region, reference, status
+      ]);
+    }
+
+    async function addPermit(
+      eventId, customerId, type, season, region, validFrom, validTo, status
+    ) {
+      await client.query(`
+        INSERT INTO permits
+          (event_id, customer_id, permit_type, season, region,
+           valid_from, valid_to, status)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      `, [
+        eventId, customerId, type, season, region,
+        validFrom, validTo, status
+      ]);
+    }
+
+    async function addPass(
+      eventId, customerId, type, validFrom, validTo, status
+    ) {
+      await client.query(`
+        INSERT INTO passes
+          (event_id, customer_id, pass_type, valid_from, valid_to, status)
+        VALUES ($1, $2, $3, $4, $5, $6)
+      `, [eventId, customerId, type, validFrom, validTo, status]);
+    }
+
+    const englishCustomer = await addCustomer(
+      "CLIENT-001",
+      "Taylor Morgan",
+      "15145550101",
+      "en"
+    );
+
+    const huntingCustomer = await addCustomer(
+      "CLIENT-002",
+      "Marc Gagnon",
+      "15145550102",
+      "fr-CA"
+    );
+
+    const annualPassCustomer = await addCustomer(
+      "CLIENT-003",
+      "Sophie Nguyen",
+      "15145550103",
+      "fr-CA"
+    );
+
+    const mixedCustomer = await addCustomer(
+      "CLIENT-004",
+      "Olivier Pelletier",
+      "15145550104",
+      "fr-CA"
+    );
+
+    // Profil anglophone : retours annuels au même camping.
+    for (const year of ["2022", "2023", "2024", "2025"]) {
+      await addReservation(
+        `seed-camping-taylor-${year}`,
+        englishCustomer,
+        "Camping",
+        `${year}-07-18`,
+        "Camping du Lac-Monroe",
+        "Parc national du Mont-Tremblant",
+        `REF-CAMP-42-${year}`,
+        "Complétée"
+      );
+    }
+
+    // Historique de chasse dans la même réserve.
+    for (const year of ["2023", "2024", "2025"]) {
+      await addReservation(
+        `seed-hunting-marc-${year}`,
+        huntingCustomer,
+        "Chasse",
+        `${year}-10-05`,
+        "Séjour de chasse — secteur de la réserve",
+        "Réserve faunique de Matane",
+        `REF-HUNT-MATANE-${year}`,
+        "Complétée"
+      );
+    }
+
+    await addPermit(
+      "seed-permit-marc-2025",
+      huntingCustomer,
+      "Permis de chasse",
+      "2025",
+      "Réserve faunique de Matane",
+      "2025-09-01",
+      "2025-11-30",
+      "Expiré"
+    );
+
+    // Profil avec passe annuelle et réservations de camping.
+    await addPass(
+      "seed-pass-sophie-2025",
+      annualPassCustomer,
+      "Passe annuelle — accès aux parcs",
+      "2025-01-01",
+      "2025-12-31",
+      "Expiré"
+    );
+
+    await addPass(
+      "seed-pass-sophie-2026",
+      annualPassCustomer,
+      "Passe annuelle — accès aux parcs",
+      "2026-01-01",
+      "2026-12-31",
+      "Valide"
+    );
+
+    await addReservation(
+      "seed-camping-sophie-2024",
+      annualPassCustomer,
+      "Camping",
+      "2024-08-10",
+      "Camping Les Alluvions",
+      "Parc national de la Jacques-Cartier",
+      "REF-CAMP-JC-2024",
+      "Complétée"
+    );
+
+    await addReservation(
+      "seed-camping-sophie-2025",
+      annualPassCustomer,
+      "Camping",
+      "2025-08-12",
+      "Camping Les Alluvions",
+      "Parc national de la Jacques-Cartier",
+      "REF-CAMP-JC-2025",
+      "Complétée"
+    );
+
+    // Profil avec passe annuelle, camping et chasse.
+    await addPass(
+      "seed-pass-olivier-2026",
+      mixedCustomer,
+      "Passe annuelle — accès aux parcs",
+      "2026-01-01",
+      "2026-12-31",
+      "Valide"
+    );
+
+    await addReservation(
+      "seed-camping-olivier-2023",
+      mixedCustomer,
+      "Camping",
+      "2023-07-22",
+      "Camping du Lac-Stukely",
+      "Parc national du Mont-Orford",
+      "REF-CAMP-ORFORD-2023",
+      "Complétée"
+    );
+
+    await addReservation(
+      "seed-hunting-olivier-2024",
+      mixedCustomer,
+      "Chasse",
+      "2024-10-12",
+      "Séjour de chasse — secteur de la réserve",
+      "Réserve faunique de Portneuf",
+      "REF-HUNT-PORTNEUF-2024",
+      "Complétée"
+    );
+
+    await addPermit(
+      "seed-permit-olivier-2024",
+      mixedCustomer,
+      "Permis de chasse",
+      "2024",
+      "Réserve faunique de Portneuf",
+      "2024-09-01",
+      "2024-11-30",
+      "Expiré"
+    );
+
+    await client.query("COMMIT");
+    console.log("Initial customer records created.");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
 async function initializeDatabase() {
@@ -231,133 +486,7 @@ async function initializeDatabase() {
     );
   `);
 
-  await seedDemoData();
-}
-
-async function seedDemoData() {
-  const existing = await pool.query("SELECT COUNT(*)::int AS count FROM customers");
-  if (existing.rows[0].count > 0) return;
-
-  const client = await pool.connect();
-  try {
-    await client.query("BEGIN");
-
-    // Recheck after acquiring the transaction connection to avoid reseeding.
-    const count = await client.query("SELECT COUNT(*)::int AS count FROM customers");
-    if (count.rows[0].count > 0) {
-      await client.query("COMMIT");
-      return;
-    }
-
-    const addCustomer = async (number, name, phone, language) => {
-      const result = await client.query(`
-        INSERT INTO customers (customer_number, name, phone, language)
-        VALUES ($1, $2, $3, $4)
-        RETURNING id
-      `, [number, name, phone, language]);
-      return result.rows[0].id;
-    };
-
-    const addReservation = (eventId, id, category, date, location, region, reference, status) =>
-      client.query(`
-        INSERT INTO reservations
-          (event_id, customer_id, category, date, location, region, reference, status)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-      `, [eventId, id, category, date, location, region, reference, status]);
-
-    const addPermit = (eventId, id, type, season, region, from, to, status) =>
-      client.query(`
-        INSERT INTO permits
-          (event_id, customer_id, permit_type, season, region, valid_from, valid_to, status)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-      `, [eventId, id, type, season, region, from, to, status]);
-
-    const addPass = (eventId, id, type, from, to, status) =>
-      client.query(`
-        INSERT INTO passes
-          (event_id, customer_id, pass_type, valid_from, valid_to, status)
-        VALUES ($1, $2, $3, $4, $5, $6)
-      `, [eventId, id, type, from, to, status]);
-
-    const english = await addCustomer(
-      "DEMO-001", "Taylor Morgan", "15145550101", "en"
-    );
-    const hunter = await addCustomer(
-      "DEMO-002", "Marc Gagnon", "15145550102", "fr-CA"
-    );
-    const annualPass = await addCustomer(
-      "DEMO-003", "Sophie Nguyen", "15145550103", "fr-CA"
-    );
-    const mixed = await addCustomer(
-      "DEMO-004", "Olivier Pelletier", "15145550104", "fr-CA"
-    );
-
-    for (const year of ["2022", "2023", "2024", "2025"]) {
-      await addReservation(
-        `seed-camp-taylor-${year}`, english, "Camping",
-        `${year}-07-18`, "Camping — emplacement fictif 42",
-        "Parc de démonstration", "DEMO-CAMP-42", "Complétée"
-      );
-    }
-
-    for (const year of ["2023", "2024", "2025"]) {
-      await addReservation(
-        `seed-hunt-marc-${year}`, hunter, "Chasse",
-        `${year}-10-05`, "Réservation de chasse — secteur fictif",
-        "Région fictive de Matane", `DEMO-HUNT-${year}`, "Complétée"
-      );
-    }
-    await addPermit(
-      "seed-permit-marc-2025", hunter, "Permis de chasse",
-      "2025", "Région fictive de Matane", "2025-09-01", "2025-11-30", "Expiré"
-    );
-
-    await addPass(
-      "seed-pass-sophie-2025", annualPass, "Passe annuelle — accès aux parcs",
-      "2025-01-01", "2025-12-31", "Expiré"
-    );
-    await addPass(
-      "seed-pass-sophie-2026", annualPass, "Passe annuelle — accès aux parcs",
-      "2026-01-01", "2026-12-31", "Valide"
-    );
-    await addReservation(
-      "seed-camp-sophie-2024", annualPass, "Camping", "2024-08-10",
-      "Camping — emplacement fictif 18", "Parc de démonstration",
-      "DEMO-CAMP-18", "Complétée"
-    );
-    await addReservation(
-      "seed-camp-sophie-2025", annualPass, "Camping", "2025-08-12",
-      "Camping — emplacement fictif 18", "Parc de démonstration",
-      "DEMO-CAMP-18", "Complétée"
-    );
-
-    await addPass(
-      "seed-pass-olivier-2026", mixed, "Passe annuelle — accès aux parcs",
-      "2026-01-01", "2026-12-31", "Valide"
-    );
-    await addReservation(
-      "seed-camp-olivier-2023", mixed, "Camping", "2023-07-22",
-      "Camping — emplacement fictif 07", "Parc de démonstration",
-      "DEMO-CAMP-07", "Complétée"
-    );
-    await addReservation(
-      "seed-hunt-olivier-2024", mixed, "Chasse", "2024-10-12",
-      "Réservation de chasse — secteur fictif", "Région fictive de Portneuf",
-      "DEMO-HUNT-2024", "Complétée"
-    );
-    await addPermit(
-      "seed-permit-olivier-2024", mixed, "Permis de chasse", "2024",
-      "Région fictive de Portneuf", "2024-09-01", "2024-11-30", "Expiré"
-    );
-
-    await client.query("COMMIT");
-    console.log("Seeded four fictional SÉPAQ demo profiles.");
-  } catch (error) {
-    await client.query("ROLLBACK");
-    throw error;
-  } finally {
-    client.release();
-  }
+  await seedCustomerData();
 }
 
 app.get("/health", async (req, res) => {
@@ -369,11 +498,15 @@ app.get("/health", async (req, res) => {
   }
 });
 
-// Public, read-only demo lookup. Use fictitious data only.
+// Public, read-only customer lookup. Use fictional records only.
 app.get("/api/users/:phone", async (req, res) => {
   try {
     const phone = normalizePhone(req.params.phone);
-    const result = await pool.query("SELECT * FROM customers WHERE phone = $1", [phone]);
+    const result = await pool.query(
+      "SELECT * FROM customers WHERE phone = $1",
+      [phone]
+    );
+
     return await sendProfile(res, result.rows[0] || null);
   } catch (error) {
     return res.status(400).json({ error: error.message });
@@ -382,11 +515,15 @@ app.get("/api/users/:phone", async (req, res) => {
 
 app.get("/api/customers", async (req, res) => {
   try {
-    if (Boolean(req.query.phone) === Boolean(req.query.customerNumber)) {
+    const hasPhone = Boolean(req.query.phone);
+    const hasNumber = Boolean(req.query.customerNumber);
+
+    if (hasPhone === hasNumber) {
       return res.status(400).json({
         error: "Provide exactly one query parameter: customerNumber or phone"
       });
     }
+
     return await sendProfile(res, await findCustomer(req.query));
   } catch (error) {
     return res.status(400).json({ error: error.message });
@@ -409,8 +546,11 @@ app.post("/api/customers", agentAuth, async (req, res) => {
     return res.status(201).json({ customer: customerRow(result.rows[0]) });
   } catch (error) {
     if (error.code === "23505") {
-      return res.status(409).json({ error: "Customer number or phone already exists" });
+      return res.status(409).json({
+        error: "Customer number or phone already exists"
+      });
     }
+
     return res.status(400).json({ error: error.message });
   }
 });
@@ -418,6 +558,7 @@ app.post("/api/customers", agentAuth, async (req, res) => {
 app.put("/api/customers/:id", agentAuth, async (req, res) => {
   try {
     const id = Number(req.params.id);
+
     if (!Number.isInteger(id) || id < 1) {
       return res.status(400).json({ error: "Invalid ID" });
     }
@@ -435,73 +576,90 @@ app.put("/api/customers/:id", agentAuth, async (req, res) => {
       id
     ]);
 
-    if (!result.rows[0]) return res.status(404).json({ error: "Customer not found" });
+    if (!result.rows[0]) {
+      return res.status(404).json({ error: "Customer not found" });
+    }
+
     return res.json({ customer: customerRow(result.rows[0]) });
   } catch (error) {
     if (error.code === "23505") {
-      return res.status(409).json({ error: "Customer number or phone already exists" });
+      return res.status(409).json({
+        error: "Customer number or phone already exists"
+      });
     }
+
     return res.status(400).json({ error: error.message });
   }
 });
 
-// Add a reservation, permit, or pass. Repeated eventIds are idempotent.
+// Add a reservation, permit, or pass through the webhook.
 app.post("/api/webhooks/sepaq", botOrAgentAuth, async (req, res) => {
-  const client = await pool.connect();
+  let client;
+
   try {
     const eventId = text(req.body.eventId, "eventId", true, 120);
     const eventType = text(req.body.eventType, "eventType", true, 30);
     const number = customerNumber(req.body.customerNumber);
     const data = req.body.data || {};
 
-    const customerResult = await client.query(
-      "SELECT * FROM customers WHERE customer_number = $1",
-      [number]
-    );
-    const customer = customerResult.rows[0];
-    if (!customer) return res.status(404).json({ error: "Customer not found" });
+    const customer = await getCustomerByNumber(number);
 
+    if (!customer) {
+      return res.status(404).json({ error: "Customer not found" });
+    }
+
+    client = await pool.connect();
     await client.query("BEGIN");
-    const event = await client.query(`
+
+    const insertedEvent = await client.query(`
       INSERT INTO webhook_events (event_id, event_type)
       VALUES ($1, $2)
       ON CONFLICT (event_id) DO NOTHING
       RETURNING event_id
     `, [eventId, eventType]);
 
-    if (!event.rows.length) {
+    if (!insertedEvent.rows.length) {
       await client.query("ROLLBACK");
       return res.json({ duplicate: true, eventId });
     }
 
     let recordId;
+
     if (eventType === "reservation") {
       const category = text(data.category, "data.category", true, 30);
+
       if (!["Camping", "Chasse"].includes(category)) {
         throw new Error("category must be Camping or Chasse");
       }
+
       const result = await client.query(`
         INSERT INTO reservations
-          (event_id, customer_id, category, date, location, region, reference, status)
+          (event_id, customer_id, category, date, location,
+           region, reference, status)
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
         RETURNING id
       `, [
-        eventId, customer.id, category,
+        eventId,
+        customer.id,
+        category,
         text(data.date, "data.date", true, 10),
         text(data.location, "data.location", true, 200),
         text(data.region, "data.region", false, 200),
         text(data.reference, "data.reference", false, 100),
         text(data.status || "Confirmée", "data.status", true, 40)
       ]);
+
       recordId = result.rows[0].id;
     } else if (eventType === "permit") {
       const result = await client.query(`
         INSERT INTO permits
-          (event_id, customer_id, permit_type, season, region, valid_from, valid_to, status)
+          (event_id, customer_id, permit_type, season, region,
+           valid_from, valid_to, status)
         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
         RETURNING id
       `, [
-        eventId, customer.id,
+        eventId,
+        customer.id,
         text(data.permitType, "data.permitType", true, 120),
         text(data.season, "data.season", false, 30),
         text(data.region, "data.region", false, 200),
@@ -509,6 +667,7 @@ app.post("/api/webhooks/sepaq", botOrAgentAuth, async (req, res) => {
         text(data.validTo, "data.validTo", false, 10),
         text(data.status || "Valide", "data.status", true, 40)
       ]);
+
       recordId = result.rows[0].id;
     } else if (eventType === "pass") {
       const result = await client.query(`
@@ -517,69 +676,107 @@ app.post("/api/webhooks/sepaq", botOrAgentAuth, async (req, res) => {
         VALUES ($1, $2, $3, $4, $5, $6)
         RETURNING id
       `, [
-        eventId, customer.id,
+        eventId,
+        customer.id,
         text(data.passType, "data.passType", true, 120),
         text(data.validFrom, "data.validFrom", false, 10),
         text(data.validTo, "data.validTo", false, 10),
         text(data.status || "Valide", "data.status", true, 40)
       ]);
+
       recordId = result.rows[0].id;
     } else {
       throw new Error("eventType must be reservation, permit, or pass");
     }
 
     await client.query("COMMIT");
-    return res.status(201).json({ duplicate: false, eventId, eventType, recordId });
+
+    return res.status(201).json({
+      duplicate: false,
+      eventId,
+      eventType,
+      recordId
+    });
   } catch (error) {
-    await client.query("ROLLBACK").catch(() => {});
+    if (client) await client.query("ROLLBACK").catch(() => {});
+
     if (error.code === "23505") {
       return res.status(409).json({ error: "Duplicate event or record" });
     }
+
     return res.status(400).json({ error: error.message });
   } finally {
-    client.release();
+    if (client) client.release();
   }
 });
 
-// Save or update a webhook conversation summary.
-app.post("/api/webhooks/conversation-summary", botOrAgentAuth, async (req, res) => {
-  try {
-    const intent = text(req.body.intent, "intent", true, 40);
-    const subject = text(req.body.subject, "subject", true, 200);
-    const summary = text(req.body.summary, "summary", true, 4000);
-    const outcome = text(req.body.outcome, "outcome", true, 40);
-    const language = text(req.body.language || "fr-CA", "language", true, 20);
-    const conversationId = text(req.body.conversationId, "conversationId", false, 160) || null;
-
-    const allowedIntents = ["camping", "hunting", "permit", "pass", "other"];
-    const allowedOutcomes = ["information_provided", "request_saved", "caller_needs_agent", "not_completed"];
-    if (!allowedIntents.includes(intent)) throw new Error("Invalid intent");
-    if (!allowedOutcomes.includes(outcome)) throw new Error("Invalid outcome");
-
-    const suppliedPhone = req.body.phone ? normalizePhone(req.body.phone) : null;
-    const suppliedNumber = req.body.customerNumber
-      ? customerNumber(req.body.customerNumber)
-      : null;
-    if (!suppliedPhone && !suppliedNumber) {
-      throw new Error("Provide phone or customerNumber");
-    }
-
-    const client = await pool.connect();
+app.post(
+  "/api/webhooks/conversation-summary",
+  botOrAgentAuth,
+  async (req, res) => {
     try {
-      let customer = null;
-      if (suppliedNumber) customer = await getCustomerByNumber(suppliedNumber);
+      const intent = text(req.body.intent, "intent", true, 40);
+      const subject = text(req.body.subject, "subject", true, 200);
+      const summary = text(req.body.summary, "summary", true, 4000);
+      const outcome = text(req.body.outcome, "outcome", true, 40);
+      const language = text(req.body.language || "fr-CA", "language", true, 20);
+      const conversationId =
+        text(req.body.conversationId, "conversationId", false, 160) || null;
+
+      const validIntents = ["camping", "hunting", "permit", "pass", "other"];
+      const validOutcomes = [
+        "information_provided",
+        "request_saved",
+        "caller_needs_agent",
+        "not_completed"
+      ];
+
+      if (!validIntents.includes(intent)) {
+        throw new Error("Invalid intent");
+      }
+
+      if (!validOutcomes.includes(outcome)) {
+        throw new Error("Invalid outcome");
+      }
+
+      const suppliedPhone = req.body.phone
+        ? normalizePhone(req.body.phone)
+        : null;
+
+      const suppliedNumber = req.body.customerNumber
+        ? customerNumber(req.body.customerNumber)
+        : null;
+
+      if (!suppliedPhone && !suppliedNumber) {
+        throw new Error("Provide phone or customerNumber");
+      }
+
+      let customer = suppliedNumber
+        ? await getCustomerByNumber(suppliedNumber)
+        : null;
+
       if (suppliedPhone) {
-        const found = await client.query("SELECT * FROM customers WHERE phone = $1", [suppliedPhone]);
-        if (customer && found.rows[0] && customer.id !== found.rows[0].id) {
+        const result = await pool.query(
+          "SELECT * FROM customers WHERE phone = $1",
+          [suppliedPhone]
+        );
+
+        const phoneCustomer = result.rows[0] || null;
+
+        if (customer && phoneCustomer && customer.id !== phoneCustomer.id) {
           throw new Error("Phone and customerNumber belong to different customers");
         }
-        customer = customer || found.rows[0] || null;
+
+        customer = customer || phoneCustomer;
       }
 
       const phone = suppliedPhone || (customer && customer.phone);
-      if (!phone) throw new Error("A phone is required for an unknown customer");
 
-      const result = await client.query(`
+      if (!phone) {
+        throw new Error("A phone number is required for an unknown customer");
+      }
+
+      const result = await pool.query(`
         INSERT INTO conversation_summaries
           (conversation_id, customer_id, phone, customer_number, intent,
            subject, summary, outcome, language)
@@ -594,57 +791,79 @@ app.post("/api/webhooks/conversation-summary", botOrAgentAuth, async (req, res) 
           outcome = EXCLUDED.outcome,
           language = EXCLUDED.language,
           updated_at = CURRENT_TIMESTAMP
-        RETURNING id, conversation_id AS "conversationId",
-                  customer_id AS "customerId", phone,
-                  customer_number AS "customerNumber",
-                  intent, subject, summary, outcome, language,
-                  created_at AS "createdAt", updated_at AS "updatedAt"
+        RETURNING id,
+          conversation_id AS "conversationId",
+          customer_id AS "customerId",
+          phone,
+          customer_number AS "customerNumber",
+          intent,
+          subject,
+          summary,
+          outcome,
+          language,
+          created_at AS "createdAt",
+          updated_at AS "updatedAt"
       `, [
-        conversationId, customer ? customer.id : null, phone,
+        conversationId,
+        customer ? customer.id : null,
+        phone,
         suppliedNumber || (customer && customer.customer_number) || null,
-        intent, subject, summary, outcome, language
+        intent,
+        subject,
+        summary,
+        outcome,
+        language
       ]);
 
-      return res.status(201).json({ conversationSummary: result.rows[0] });
-    } finally {
-      client.release();
-    }
-  } catch (error) {
-    return res.status(400).json({ error: error.message });
-  }
-});
-
-app.get("/api/conversation-summaries", botOrAgentAuth, async (req, res) => {
-  try {
-    if (Boolean(req.query.phone) === Boolean(req.query.customerNumber)) {
-      return res.status(400).json({
-        error: "Provide exactly one query parameter: customerNumber or phone"
+      return res.status(201).json({
+        conversationSummary: result.rows[0]
       });
+    } catch (error) {
+      return res.status(400).json({ error: error.message });
     }
-
-    const result = req.query.customerNumber
-      ? await pool.query(`
-          SELECT conversation_id AS "conversationId", phone,
-                 customer_number AS "customerNumber", intent, subject,
-                 summary, outcome, language, created_at AS "createdAt"
-          FROM conversation_summaries
-          WHERE customer_number = $1
-          ORDER BY id DESC LIMIT 50
-        `, [customerNumber(req.query.customerNumber)])
-      : await pool.query(`
-          SELECT conversation_id AS "conversationId", phone,
-                 customer_number AS "customerNumber", intent, subject,
-                 summary, outcome, language, created_at AS "createdAt"
-          FROM conversation_summaries
-          WHERE phone = $1
-          ORDER BY id DESC LIMIT 50
-        `, [normalizePhone(req.query.phone)]);
-
-    return res.json({ conversationSummaries: result.rows });
-  } catch (error) {
-    return res.status(400).json({ error: error.message });
   }
-});
+);
+
+app.get(
+  "/api/conversation-summaries",
+  botOrAgentAuth,
+  async (req, res) => {
+    try {
+      const hasPhone = Boolean(req.query.phone);
+      const hasNumber = Boolean(req.query.customerNumber);
+
+      if (hasPhone === hasNumber) {
+        return res.status(400).json({
+          error: "Provide exactly one query parameter: customerNumber or phone"
+        });
+      }
+
+      const result = hasNumber
+        ? await pool.query(`
+            SELECT conversation_id AS "conversationId", phone,
+                   customer_number AS "customerNumber", intent, subject,
+                   summary, outcome, language, created_at AS "createdAt"
+            FROM conversation_summaries
+            WHERE customer_number = $1
+            ORDER BY id DESC
+            LIMIT 50
+          `, [customerNumber(req.query.customerNumber)])
+        : await pool.query(`
+            SELECT conversation_id AS "conversationId", phone,
+                   customer_number AS "customerNumber", intent, subject,
+                   summary, outcome, language, created_at AS "createdAt"
+            FROM conversation_summaries
+            WHERE phone = $1
+            ORDER BY id DESC
+            LIMIT 50
+          `, [normalizePhone(req.query.phone)]);
+
+      return res.json({ conversationSummaries: result.rows });
+    } catch (error) {
+      return res.status(400).json({ error: error.message });
+    }
+  }
+);
 
 app.use(express.static(path.join(__dirname, "public")));
 
@@ -652,9 +871,11 @@ app.use((error, req, res, next) => {
   if (error.type === "entity.parse.failed") {
     return res.status(400).json({ error: "Invalid JSON" });
   }
+
   if (error.type === "entity.too.large") {
     return res.status(413).json({ error: "Request body is too large" });
   }
+
   console.error("Unexpected server error:", error.message);
   return res.status(500).json({ error: "Internal server error" });
 });
