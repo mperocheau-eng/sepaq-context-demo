@@ -8,6 +8,7 @@ const { Pool } = require("pg");
 const app = express();
 app.disable("x-powered-by");
 app.use(express.json({ limit: "64kb" }));
+
 app.use((req, res, next) => {
   res.set("Cache-Control", "no-store");
   next();
@@ -198,7 +199,6 @@ async function seedCustomerData() {
   try {
     await client.query("BEGIN");
 
-    // Recheck after opening the transaction.
     const recheck = await client.query(
       "SELECT COUNT(*)::int AS count FROM customers"
     );
@@ -258,7 +258,7 @@ async function seedCustomerData() {
     const englishCustomer = await addCustomer(
       "CLIENT-001",
       "Taylor Morgan",
-      "15145550101",
+      "15142933641",
       "en"
     );
 
@@ -283,7 +283,6 @@ async function seedCustomerData() {
       "fr-CA"
     );
 
-    // Profil anglophone : retours annuels au même camping.
     for (const year of ["2022", "2023", "2024", "2025"]) {
       await addReservation(
         `seed-camping-taylor-${year}`,
@@ -297,7 +296,6 @@ async function seedCustomerData() {
       );
     }
 
-    // Historique de chasse dans la même réserve.
     for (const year of ["2023", "2024", "2025"]) {
       await addReservation(
         `seed-hunting-marc-${year}`,
@@ -322,7 +320,6 @@ async function seedCustomerData() {
       "Expiré"
     );
 
-    // Profil avec passe annuelle et réservations de camping.
     await addPass(
       "seed-pass-sophie-2025",
       annualPassCustomer,
@@ -363,7 +360,6 @@ async function seedCustomerData() {
       "Complétée"
     );
 
-    // Profil avec passe annuelle, camping et chasse.
     await addPass(
       "seed-pass-olivier-2026",
       mixedCustomer,
@@ -492,27 +488,56 @@ async function initializeDatabase() {
 app.get("/health", async (req, res) => {
   try {
     await pool.query("SELECT 1");
-    res.json({ ok: true, database: "connected" });
+    return res.json({ ok: true, database: "connected" });
   } catch (error) {
-    res.status(503).json({ ok: false, database: "unavailable" });
+    return res.status(503).json({
+      ok: false,
+      database: "unavailable"
+    });
   }
 });
 
-// Public, read-only customer lookup. Use fictional records only.
+// Recherche publique par téléphone.
+// Le paramètre date est facultatif et filtre les réservations.
+// Exemple : /api/users/15142933641?date=2025-07-18
 app.get("/api/users/:phone", async (req, res) => {
   try {
-    const phone = normalizePhone(req.params.phone);
+    const normalizedPhone = normalizePhone(req.params.phone);
     const result = await pool.query(
       "SELECT * FROM customers WHERE phone = $1",
-      [phone]
+      [normalizedPhone]
     );
+    const customer = result.rows[0];
 
-    return await sendProfile(res, result.rows[0] || null);
+    if (!customer) {
+      return res.status(404).json({ error: "Customer not found" });
+    }
+
+    const profile = await getProfile(customer);
+    const date = req.query.date;
+
+    if (date !== undefined) {
+      if (
+        typeof date !== "string" ||
+        !/^\d{4}-\d{2}-\d{2}$/.test(date)
+      ) {
+        return res.status(400).json({
+          error: "date must use YYYY-MM-DD format"
+        });
+      }
+
+      profile.reservations = profile.reservations.filter(
+        reservation => reservation.date === date
+      );
+    }
+
+    return res.json(profile);
   } catch (error) {
     return res.status(400).json({ error: error.message });
   }
 });
 
+// Recherche publique par numéro de client ou téléphone.
 app.get("/api/customers", async (req, res) => {
   try {
     const hasPhone = Boolean(req.query.phone);
@@ -530,6 +555,7 @@ app.get("/api/customers", async (req, res) => {
   }
 });
 
+// Créer un client — clé d’agent requise.
 app.post("/api/customers", agentAuth, async (req, res) => {
   try {
     const number = customerNumber(req.body.customerNumber);
@@ -543,7 +569,9 @@ app.post("/api/customers", agentAuth, async (req, res) => {
       RETURNING *
     `, [number, name, phone, language]);
 
-    return res.status(201).json({ customer: customerRow(result.rows[0]) });
+    return res.status(201).json({
+      customer: customerRow(result.rows[0])
+    });
   } catch (error) {
     if (error.code === "23505") {
       return res.status(409).json({
@@ -555,6 +583,7 @@ app.post("/api/customers", agentAuth, async (req, res) => {
   }
 });
 
+// Modifier un client — clé d’agent requise.
 app.put("/api/customers/:id", agentAuth, async (req, res) => {
   try {
     const id = Number(req.params.id);
@@ -580,7 +609,9 @@ app.put("/api/customers/:id", agentAuth, async (req, res) => {
       return res.status(404).json({ error: "Customer not found" });
     }
 
-    return res.json({ customer: customerRow(result.rows[0]) });
+    return res.json({
+      customer: customerRow(result.rows[0])
+    });
   } catch (error) {
     if (error.code === "23505") {
       return res.status(409).json({
@@ -592,7 +623,7 @@ app.put("/api/customers/:id", agentAuth, async (req, res) => {
   }
 });
 
-// Add a reservation, permit, or pass through the webhook.
+// Ajouter une réservation, un permis ou une passe par webhook.
 app.post("/api/webhooks/sepaq", botOrAgentAuth, async (req, res) => {
   let client;
 
@@ -601,7 +632,6 @@ app.post("/api/webhooks/sepaq", botOrAgentAuth, async (req, res) => {
     const eventType = text(req.body.eventType, "eventType", true, 30);
     const number = customerNumber(req.body.customerNumber);
     const data = req.body.data || {};
-
     const customer = await getCustomerByNumber(number);
 
     if (!customer) {
@@ -698,10 +728,14 @@ app.post("/api/webhooks/sepaq", botOrAgentAuth, async (req, res) => {
       recordId
     });
   } catch (error) {
-    if (client) await client.query("ROLLBACK").catch(() => {});
+    if (client) {
+      await client.query("ROLLBACK").catch(() => {});
+    }
 
     if (error.code === "23505") {
-      return res.status(409).json({ error: "Duplicate event or record" });
+      return res.status(409).json({
+        error: "Duplicate event or record"
+      });
     }
 
     return res.status(400).json({ error: error.message });
@@ -710,6 +744,7 @@ app.post("/api/webhooks/sepaq", botOrAgentAuth, async (req, res) => {
   }
 });
 
+// Enregistrer ou actualiser un résumé de conversation.
 app.post(
   "/api/webhooks/conversation-summary",
   botOrAgentAuth,
@@ -756,12 +791,12 @@ app.post(
         : null;
 
       if (suppliedPhone) {
-        const result = await pool.query(
+        const found = await pool.query(
           "SELECT * FROM customers WHERE phone = $1",
           [suppliedPhone]
         );
 
-        const phoneCustomer = result.rows[0] || null;
+        const phoneCustomer = found.rows[0] || null;
 
         if (customer && phoneCustomer && customer.id !== phoneCustomer.id) {
           throw new Error("Phone and customerNumber belong to different customers");
@@ -770,9 +805,9 @@ app.post(
         customer = customer || phoneCustomer;
       }
 
-      const phone = suppliedPhone || (customer && customer.phone);
+      const normalizedPhone = suppliedPhone || (customer && customer.phone);
 
-      if (!phone) {
+      if (!normalizedPhone) {
         throw new Error("A phone number is required for an unknown customer");
       }
 
@@ -806,7 +841,7 @@ app.post(
       `, [
         conversationId,
         customer ? customer.id : null,
-        phone,
+        normalizedPhone,
         suppliedNumber || (customer && customer.customer_number) || null,
         intent,
         subject,
@@ -824,6 +859,7 @@ app.post(
   }
 );
 
+// Récupérer les résumés par téléphone ou numéro client.
 app.get(
   "/api/conversation-summaries",
   botOrAgentAuth,
@@ -858,7 +894,9 @@ app.get(
             LIMIT 50
           `, [normalizePhone(req.query.phone)]);
 
-      return res.json({ conversationSummaries: result.rows });
+      return res.json({
+        conversationSummaries: result.rows
+      });
     } catch (error) {
       return res.status(400).json({ error: error.message });
     }
@@ -873,18 +911,24 @@ app.use((error, req, res, next) => {
   }
 
   if (error.type === "entity.too.large") {
-    return res.status(413).json({ error: "Request body is too large" });
+    return res.status(413).json({
+      error: "Request body is too large"
+    });
   }
 
   console.error("Unexpected server error:", error.message);
-  return res.status(500).json({ error: "Internal server error" });
+  return res.status(500).json({
+    error: "Internal server error"
+  });
 });
 
 const port = process.env.PORT || 3000;
 
 initializeDatabase()
   .then(() => {
-    app.listen(port, () => console.log(`Listening on port ${port}`));
+    app.listen(port, () => {
+      console.log(`Listening on port ${port}`);
+    });
   })
   .catch(error => {
     console.error("Database initialization failed:", error.message);
